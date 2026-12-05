@@ -2,6 +2,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -67,10 +68,6 @@ pub fn run(repo: &Path, args: &[&str]) -> Option<String> {
 	}
 }
 
-pub fn is_repo(path: &Path) -> bool {
-	run(path, &["rev-parse", "--git-dir"]).is_some()
-}
-
 pub fn find_root(path: &Path) -> Option<PathBuf> {
 	run(path, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
 }
@@ -86,14 +83,59 @@ pub struct RepoInfo {
 	pub last_edited: String,
 }
 
-pub fn repo_info(repo: &Path) -> RepoInfo {
+pub struct Snapshot {
+	pub path: PathBuf,
+	pub info: RepoInfo,
+	pub commits: Vec<Commit>,
+	pub status: Status,
+}
+
+/// Everything gobs records about a repo, or None if `repo` isn't a git work tree.
+pub fn snapshot(repo: &Path, max_commits: i64) -> Option<Snapshot> {
+	let status = status(repo)?;
+	Some(Snapshot {
+		path: repo.to_path_buf(),
+		info: repo_info(repo, &status.branch),
+		commits: recent_commits(repo, max_commits),
+		status,
+	})
+}
+
+/// `snapshot` for each repo, run across a thread pool. Results keep the input order.
+pub fn snapshot_all(repos: &[PathBuf], max_commits: i64) -> Vec<Option<Snapshot>> {
+	let workers = thread::available_parallelism().map_or(4, |n| n.get()).min(repos.len()).max(1);
+	let next = AtomicUsize::new(0);
+	let mut results: Vec<Option<Snapshot>> = repos.iter().map(|_| None).collect();
+	thread::scope(|scope| {
+		let handles: Vec<_> = (0..workers)
+			.map(|_| {
+				scope.spawn(|| {
+					let mut done = Vec::new();
+					loop {
+						let i = next.fetch_add(1, Ordering::Relaxed);
+						let Some(repo) = repos.get(i) else { break done };
+						done.push((i, snapshot(repo, max_commits)));
+					}
+				})
+			})
+			.collect();
+		for h in handles {
+			for (i, snap) in h.join().expect("snapshot worker panicked") {
+				results[i] = snap;
+			}
+		}
+	});
+	results
+}
+
+fn repo_info(repo: &Path, current_branch: &str) -> RepoInfo {
 	let tracked = run(repo, &["ls-files", "-z"])
 		.map(|raw| raw.split('\0').filter(|f| !f.is_empty()).map(String::from).collect::<Vec<_>>());
 	RepoInfo {
 		name: repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
 		remote_url: run(repo, &["remote", "get-url", "origin"]).unwrap_or_default(),
-		default_branch: default_branch(repo),
-		current_branch: run(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default(),
+		default_branch: default_branch(repo, current_branch),
+		current_branch: current_branch.to_string(),
 		total_commits: run(repo, &["rev-list", "--count", "HEAD"]).and_then(|s| s.parse().ok()).unwrap_or(0),
 		is_shallow: repo.join(".git/shallow").exists(),
 		primary_language: detect_language(repo, tracked.as_deref()),
@@ -101,16 +143,28 @@ pub fn repo_info(repo: &Path) -> RepoInfo {
 	}
 }
 
-fn default_branch(repo: &Path) -> String {
-	if let Some(r) = run(repo, &["symbolic-ref", "refs/remotes/origin/HEAD"]) {
-		return r.rsplit('/').next().unwrap_or_default().to_string();
+/// origin's HEAD, else local main/master, else the current branch. One git call for all three lookups.
+fn default_branch(repo: &Path, current_branch: &str) -> String {
+	let raw = run(
+		repo,
+		&["for-each-ref", "--format=%(refname)%00%(symref)", "refs/remotes/origin/HEAD", "refs/heads/main", "refs/heads/master"],
+	)
+	.unwrap_or_default();
+	pick_default_branch(&raw, current_branch)
+}
+
+fn pick_default_branch(for_each_ref: &str, current_branch: &str) -> String {
+	let refs: Vec<(&str, &str)> = for_each_ref.lines().map(|l| l.split_once('\0').unwrap_or((l, ""))).collect();
+	let origin_head = refs.iter().find(|(r, _)| *r == "refs/remotes/origin/HEAD");
+	if let Some(branch) = origin_head.and_then(|(_, target)| target.strip_prefix("refs/remotes/origin/")) {
+		return branch.to_string();
 	}
 	for candidate in ["main", "master"] {
-		if run(repo, &["rev-parse", "--verify", &format!("refs/heads/{candidate}")]).is_some() {
+		if refs.iter().any(|(r, _)| r.strip_prefix("refs/heads/") == Some(candidate)) {
 			return candidate.to_string();
 		}
 	}
-	run(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "main".into())
+	if current_branch.is_empty() { "main".into() } else { current_branch.into() }
 }
 
 pub struct Commit {
@@ -151,18 +205,22 @@ pub struct Status {
 	pub stash_count: i64,
 }
 
-pub fn status(repo: &Path) -> Status {
-	let mut s = run(repo, &["status", "--porcelain=v2", "--branch"])
-		.map(|raw| parse_porcelain(&raw))
-		.unwrap_or_default();
-	s.branch = run(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
-	s.stash_count = run(repo, &["stash", "list"]).map_or(0, |raw| raw.lines().count() as i64);
-	s
+/// None if `repo` isn't a git work tree. `--show-stash` needs git 2.35+.
+fn status(repo: &Path) -> Option<Status> {
+	run(repo, &["status", "--porcelain=v2", "--branch", "--show-stash"]).map(|raw| parse_porcelain(&raw))
 }
 
 fn parse_porcelain(raw: &str) -> Status {
 	let mut s = Status::default();
 	for line in raw.lines() {
+		if let Some(head) = line.strip_prefix("# branch.head ") {
+			s.branch = if head == "(detached)" { "HEAD".into() } else { head.into() };
+			continue;
+		}
+		if let Some(n) = line.strip_prefix("# stash ") {
+			s.stash_count = n.parse().unwrap_or(0);
+			continue;
+		}
 		if let Some(ab) = line.strip_prefix("# branch.ab ") {
 			for p in ab.split_whitespace() {
 				if let Some(n) = p.strip_prefix('+') {
@@ -300,18 +358,28 @@ mod tests {
 
 	#[test]
 	fn porcelain() {
-		let raw = "# branch.oid abc\n# branch.head main\n# branch.ab +2 -3\n\
+		let raw = "# branch.oid abc\n# branch.head main\n# branch.ab +2 -3\n# stash 4\n\
 			1 M. N... 100644 100644 100644 aaa bbb staged.rs\n\
 			1 .M N... 100644 100644 100644 aaa bbb dir/with space.rs\n\
 			2 R. N... 100644 100644 100644 aaa bbb R100 new.rs\told.rs\n\
 			u UU N... 100644 100644 100644 100644 a b c conflict.rs\n\
 			? new file.txt";
 		let s = parse_porcelain(raw);
-		assert_eq!((s.ahead, s.behind), (2, 3));
+		assert_eq!((s.branch.as_str(), s.ahead, s.behind, s.stash_count), ("main", 2, 3, 4));
+		assert_eq!(parse_porcelain("# branch.head (detached)").branch, "HEAD");
 		assert_eq!(s.staged, ["staged.rs", "new.rs"]);
 		assert_eq!(s.modified, ["dir/with space.rs", "conflict.rs"]);
 		assert_eq!(s.untracked, ["new file.txt"]);
 		assert!(s.has_conflicts);
+	}
+
+	#[test]
+	fn default_branch_precedence() {
+		let all = "refs/heads/main\0\nrefs/heads/master\0\nrefs/remotes/origin/HEAD\0refs/remotes/origin/release/v2";
+		assert_eq!(pick_default_branch(all, "dev"), "release/v2");
+		assert_eq!(pick_default_branch("refs/heads/main/x\0\nrefs/heads/master\0", "dev"), "master");
+		assert_eq!(pick_default_branch("", "dev"), "dev");
+		assert_eq!(pick_default_branch("", ""), "main");
 	}
 
 	#[test]

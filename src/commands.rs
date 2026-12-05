@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -47,25 +48,36 @@ fn remove_stale(db: &Connection, out: &mut impl Write, quiet: bool) -> Result<us
 pub fn scan(paths: &Paths, out: &mut impl Write, bases: &[String], quiet: bool) -> Result<()> {
 	let default = std::env::var("GOBS_WORKSPACE").unwrap_or_else(|_| db::home_dir().to_string_lossy().into_owned());
 	let bases = if bases.is_empty() { std::slice::from_ref(&default) } else { bases };
-	let mut db = db::open(paths)?;
-	let mut found = 0;
+	let mut repos = Vec::new();
 	for base in bases {
 		let base = expand_user(base);
 		if !base.is_dir() {
 			writeln!(out, "skip: {} (not a directory)", base.display())?;
 			continue;
 		}
-		for repo in git::find_repos(&base, MAX_SCAN_DEPTH) {
-			if !quiet {
-				writeln!(out, "  {}", repo.display())?;
-			}
-			db::update_repo(&mut db, &repo)?;
-			found += 1;
+		repos.extend(git::find_repos(&base, MAX_SCAN_DEPTH));
+	}
+	let mut seen = HashSet::new();
+	repos.retain(|r| seen.insert(r.clone()));
+
+	// git is the slow part: run it in parallel, then write everything in one transaction.
+	let snaps = git::snapshot_all(&repos, db::COMMITS_TO_KEEP);
+	let mut db = db::open(paths)?;
+	let tx = db.transaction()?;
+	for (repo, snap) in repos.iter().zip(&snaps) {
+		if !quiet {
+			writeln!(out, "  {}", repo.display())?;
+		}
+		if let Some(snap) = snap {
+			db::store(&tx, snap)?;
 		}
 	}
+	db::prune_snapshots(&tx)?;
+	tx.commit()?;
+	let found = repos.len();
+
 	let removed = remove_stale(&db, out, quiet)?;
 	if removed > 0 {
-		db::prune_snapshots(&db)?;
 		db.execute_batch("VACUUM")?;
 	}
 	if !quiet {

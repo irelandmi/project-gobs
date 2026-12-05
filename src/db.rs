@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, params};
 
-use crate::git::{self, Commit, RepoInfo, Status};
+use crate::git::{self, Commit, RepoInfo, Snapshot, Status};
 use crate::time;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -200,19 +200,20 @@ pub fn prune_snapshots(db: &Connection) -> Result<()> {
 	Ok(())
 }
 
-pub fn update_repo(db: &mut Connection, repo: &Path) -> Result<Option<i64>> {
-	if !git::is_repo(repo) {
-		return Ok(None);
-	}
-	// Gather from git before opening the transaction to keep the write lock short.
-	let info = git::repo_info(repo);
-	let commits = git::recent_commits(repo, COMMITS_TO_KEEP);
-	let status = git::status(repo);
+pub fn store(db: &Connection, snap: &Snapshot) -> Result<i64> {
+	let id = upsert_repo(db, &snap.path.to_string_lossy(), &snap.info)?;
+	insert_commits(db, id, &snap.commits)?;
+	insert_status(db, id, &snap.status)?;
+	Ok(id)
+}
 
+pub fn update_repo(db: &mut Connection, repo: &Path) -> Result<Option<i64>> {
+	// Gather from git before opening the transaction to keep the write lock short.
+	let Some(snap) = git::snapshot(repo, COMMITS_TO_KEEP) else {
+		return Ok(None);
+	};
 	let tx = db.transaction()?;
-	let id = upsert_repo(&tx, &repo.to_string_lossy(), &info)?;
-	insert_commits(&tx, id, &commits)?;
-	insert_status(&tx, id, &status)?;
+	let id = store(&tx, &snap)?;
 	prune_snapshots(&tx)?;
 	tx.commit()?;
 	Ok(Some(id))
