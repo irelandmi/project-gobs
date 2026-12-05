@@ -6,3 +6,6 @@ build/
 .venv/
 .env
 .DS_Store
+
+# Rust
+/target/
