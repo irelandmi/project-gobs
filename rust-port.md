@@ -29,6 +29,8 @@ Dependencies: `clap`, `rusqlite` (bundled SQLite), `serde_json`.
 - `git ls-files -z` handles paths with spaces/unicode; it is run once per repo instead of twice.
 - Porcelain parsing keeps filenames that contain spaces, and uses the new path for renames.
 - `update_repo` writes in one transaction after all git calls finish.
+- `scan` gathers git data in parallel and writes once. Per repo it makes 6 git calls instead of about 11: `status --show-stash` supplies the branch and stash count (needs git 2.35+), and one `for-each-ref` resolves the default branch. About 9x faster on a 112-repo workspace (10s down to 1.1s).
+- Repos with no commits record their unborn branch name (for example `master`) instead of a blank, and default branches containing `/` are kept whole.
 - `query` also sets `PRAGMA query_only` and rejects multiple statements.
 - git output is decoded lossily, so non-UTF-8 output no longer crashes.
 - `--help` text is clap's format rather than argparse's.

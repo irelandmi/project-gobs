@@ -15,7 +15,7 @@ firecracker              ~/workspace  main     Rust        0    0    0  297  0  
 ## Requirements
 
 - macOS
-- git
+- git 2.35+
 - [Rust toolchain](https://rustup.rs) (to build)
 
 SQLite is compiled into the binary, so no system library is needed.
@@ -150,6 +150,7 @@ gobs scan --quiet &!
 - **Language detection** prefers manifest files (`Cargo.toml`, `pyproject.toml`, `package.json`, …) and otherwise falls back to counting tracked source-file extensions.
 - **Last edit** is the newest mtime among tracked files (via `git ls-files`), ignoring build artifacts and editor cruft.
 - **Status** is parsed from `git status --porcelain=v2 --branch`, capturing staged/modified/untracked counts, ahead/behind, conflicts, and stash count.
+- `scan` runs git for many repos in parallel (one worker per CPU core) and writes all results in a single transaction.
 - Each `update`/`scan` appends a **status snapshot** so history is preserved; snapshots are pruned to the last 30 days (capped at 100 per repo), and commits are kept to the most recent 50 per repo.
 
 ## Development
