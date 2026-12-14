@@ -66,6 +66,26 @@ CREATE TABLE IF NOT EXISTS tags (
 	tag TEXT NOT NULL,
 	UNIQUE(repo_id, tag)
 );
+
+CREATE TABLE IF NOT EXISTS tasks (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	repo_id INTEGER REFERENCES repositories(id) ON DELETE SET NULL,
+	title TEXT NOT NULL,
+	body TEXT DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'todo' CHECK(status IN ('backlog', 'todo', 'doing', 'done')),
+	priority INTEGER DEFAULT 0,
+	due TEXT DEFAULT '',
+	position REAL DEFAULT 0,
+	created_at TEXT DEFAULT (datetime('now')),
+	updated_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS notes (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	repo_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+	body TEXT NOT NULL,
+	created_at TEXT DEFAULT (datetime('now'))
+);
 ";
 
 pub struct Paths {

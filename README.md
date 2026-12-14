@@ -169,7 +169,10 @@ cargo run -- status
 | File | Purpose |
 |---|---|
 | `src/main.rs` | CLI definition (clap) and dispatch |
-| `src/commands.rs` | One function per subcommand |
+| `src/commands.rs` | One function per subcommand: calls `api`, formats output |
+| `src/lib.rs` | Library entry point, so other crates (e.g. a GUI) can depend on gobs |
+| `src/api.rs` | Data-returning operations: repos, tags, scan, tasks, notes |
+| `src/model.rs` | Serde view types; the only module built with `default-features = false` (wasm-safe) |
 | `src/db.rs` | Schema, migrations, writes and pruning |
 | `src/git.rs` | `git` invocation, status parsing, language and last-edit detection |
 | `src/time.rs` | ISO-8601 formatting/parsing and relative times |
@@ -183,6 +186,8 @@ Tables:
 - **commits** — last 50 commits per repo
 - **status_snapshots** — append-only status history, pruned after 30 days
 - **tags** — free-form labels per repo
+- **tasks** — project-management tasks (`backlog`/`todo`/`doing`/`done`), optionally linked to a repo
+- **notes** — free-form notes per repo
 
 Access it directly:
 

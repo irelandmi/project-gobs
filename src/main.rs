@@ -1,7 +1,4 @@
 mod commands;
-mod db;
-mod git;
-mod time;
 
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -9,8 +6,9 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand};
 
-use commands::{Sort, realpath};
-use db::Paths;
+use commands::realpath;
+use gobs::db::{self, Paths};
+use gobs::model::Sort;
 
 #[derive(Parser)]
 #[command(name = "gobs", about = "gobs — git observatory", version)]

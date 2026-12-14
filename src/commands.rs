@@ -1,90 +1,34 @@
-use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use rusqlite::types::{Value, ValueRef};
-use rusqlite::{Connection, OptionalExtension, Row, params_from_iter};
+use gobs::api::{self, text};
+use gobs::db::{self, Paths, Result};
+use gobs::model::{Repo, Sort};
+use gobs::{git, time};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::json;
 
-use crate::db::{self, Paths, Result};
-use crate::{git, time};
-
-const MAX_SCAN_DEPTH: usize = 4;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum Sort {
-	Edit,
-	Commit,
-	Name,
-	Lang,
-	Mod,
-}
-
-pub fn realpath(p: impl AsRef<Path>) -> PathBuf {
-	let p = p.as_ref();
-	fs::canonicalize(p).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(p))
-}
-
-fn expand_user(p: &str) -> PathBuf {
-	match p.strip_prefix('~') {
-		Some("") => db::home_dir(),
-		Some(rest) if rest.starts_with('/') => db::home_dir().join(&rest[1..]),
-		_ => PathBuf::from(p),
-	}
-}
-
-fn remove_stale(db: &Connection, out: &mut impl Write, quiet: bool) -> Result<usize> {
-	let stale = db::stale_repos(db)?;
-	for r in &stale {
-		db.execute("DELETE FROM repositories WHERE id = ?1", [r.id])?;
-		if !quiet {
-			writeln!(out, "  removed: {} ({})", r.name, r.path)?;
-		}
-	}
-	Ok(stale.len())
-}
+pub use gobs::api::realpath;
 
 pub fn scan(paths: &Paths, out: &mut impl Write, bases: &[String], quiet: bool) -> Result<()> {
-	let default = std::env::var("GOBS_WORKSPACE").unwrap_or_else(|_| db::home_dir().to_string_lossy().into_owned());
-	let bases = if bases.is_empty() { std::slice::from_ref(&default) } else { bases };
-	let mut repos = Vec::new();
-	for base in bases {
-		let base = expand_user(base);
-		if !base.is_dir() {
-			writeln!(out, "skip: {} (not a directory)", base.display())?;
-			continue;
-		}
-		repos.extend(git::find_repos(&base, MAX_SCAN_DEPTH));
-	}
-	let mut seen = HashSet::new();
-	repos.retain(|r| seen.insert(r.clone()));
-
-	// git is the slow part: run it in parallel, then write everything in one transaction.
-	let snaps = git::snapshot_all(&repos, db::COMMITS_TO_KEEP);
 	let mut db = db::open(paths)?;
-	let tx = db.transaction()?;
-	for (repo, snap) in repos.iter().zip(&snaps) {
-		if !quiet {
-			writeln!(out, "  {}", repo.display())?;
-		}
-		if let Some(snap) = snap {
-			db::store(&tx, snap)?;
-		}
-	}
-	db::prune_snapshots(&tx)?;
-	tx.commit()?;
-	let found = repos.len();
-
-	let removed = remove_stale(&db, out, quiet)?;
-	if removed > 0 {
-		db.execute_batch("VACUUM")?;
+	let report = api::scan(&mut db, bases)?;
+	for base in &report.skipped {
+		writeln!(out, "skip: {base} (not a directory)")?;
 	}
 	if !quiet {
-		if removed > 0 {
-			writeln!(out, "removed {removed} stale repos")?;
+		for repo in &report.scanned {
+			writeln!(out, "  {repo}")?;
 		}
-		writeln!(out, "scanned {found} repositories")?;
+		for (name, path) in &report.removed {
+			writeln!(out, "  removed: {name} ({path})")?;
+		}
+		if !report.removed.is_empty() {
+			writeln!(out, "removed {} stale repos", report.removed.len())?;
+		}
+		writeln!(out, "scanned {} repositories", report.scanned.len())?;
 	}
 	Ok(())
 }
@@ -104,83 +48,12 @@ pub fn update(paths: &Paths, out: &mut impl Write, path: &Path, quiet: bool) -> 
 	Ok(())
 }
 
-struct StatusRow {
-	name: String,
-	path: String,
-	branch: String,
-	lang: String,
-	modified: i64,
-	untracked: i64,
-	ahead: i64,
-	behind: i64,
-	stash: i64,
-	last_commit: String,
-	last_edited: String,
-}
-
-fn text(r: &Row, idx: usize) -> rusqlite::Result<String> {
-	Ok(r.get::<_, Option<String>>(idx)?.unwrap_or_default())
-}
-
-fn int(r: &Row, idx: usize) -> rusqlite::Result<i64> {
-	Ok(r.get::<_, Option<i64>>(idx)?.unwrap_or_default())
-}
-
 pub fn status(paths: &Paths, out: &mut impl Write, sort: Sort, tags: &[String]) -> Result<()> {
 	let db = db::open(paths)?;
-	let mut sql = String::from(
-		"SELECT r.name, r.path, r.current_branch, r.primary_language,
-			s.modified_count, s.untracked_count, s.ahead, s.behind, s.stash_count,
-			(SELECT max(date) FROM commits WHERE repo_id = r.id) AS last_commit,
-			r.last_edited
-		FROM repositories r
-		LEFT JOIN status_snapshots s ON s.id = (
-			SELECT id FROM status_snapshots WHERE repo_id = r.id
-			ORDER BY captured_at DESC LIMIT 1
-		)",
-	);
-	let mut params: Vec<Value> = Vec::new();
-	if !tags.is_empty() {
-		let placeholders = vec!["?"; tags.len()].join(", ");
-		sql += &format!(
-			" WHERE r.id IN (
-				SELECT repo_id FROM tags WHERE tag IN ({placeholders})
-				GROUP BY repo_id HAVING COUNT(DISTINCT tag) = ?
-			)"
-		);
-		params.extend(tags.iter().cloned().map(Value::Text));
-		params.push(Value::Integer(tags.len() as i64));
-	}
-	let mut rows = db
-		.prepare(&sql)?
-		.query_map(params_from_iter(params), |r| {
-			Ok(StatusRow {
-				name: text(r, 0)?,
-				path: text(r, 1)?,
-				branch: text(r, 2)?,
-				lang: text(r, 3)?,
-				modified: int(r, 4)?,
-				untracked: int(r, 5)?,
-				ahead: int(r, 6)?,
-				behind: int(r, 7)?,
-				stash: int(r, 8)?,
-				last_commit: text(r, 9)?,
-				last_edited: text(r, 10)?,
-			})
-		})?
-		.collect::<rusqlite::Result<Vec<_>>>()?;
-
+	let rows = api::list_repos(&db, sort, tags)?;
 	if rows.is_empty() {
 		writeln!(out, "no repositories tracked yet — run: gobs scan")?;
 		return Ok(());
-	}
-
-	match sort {
-		Sort::Edit => rows.sort_by(|a, b| b.last_edited.cmp(&a.last_edited)),
-		Sort::Commit => rows.sort_by(|a, b| b.last_commit.cmp(&a.last_commit)),
-		Sort::Name => rows.sort_by_cached_key(|r| r.name.to_lowercase()),
-		Sort::Lang => rows.sort_by_cached_key(|r| r.lang.to_lowercase()),
-		Sort::Mod => rows.sort_by_key(|r| std::cmp::Reverse(r.modified)),
 	}
 
 	let when = |s: &str| if s.is_empty() { "never".to_string() } else { time::relative(s) };
@@ -212,71 +85,12 @@ pub fn status(paths: &Paths, out: &mut impl Write, sort: Sort, tags: &[String]) 
 	Ok(())
 }
 
-struct Repo {
-	id: i64,
-	path: String,
-	name: String,
-	description: String,
-	remote_url: String,
-	default_branch: String,
-	current_branch: String,
-	primary_language: String,
-	total_commits: i64,
-	last_updated: String,
-}
-
-/// Resolves by exact name, then real path, then name prefix.
-fn resolve_repo(db: &Connection, query: &str) -> Result<Option<Repo>> {
-	let lookups = [
-		("name = ?1", query.to_string()),
-		("path = ?1", realpath(query).to_string_lossy().into_owned()),
-		("name LIKE ?1", format!("{query}%")),
-	];
-	for (cond, arg) in lookups {
-		let repo = db
-			.query_row(
-				&format!(
-					"SELECT id, path, name, description, remote_url, default_branch, current_branch,
-						primary_language, total_commits, last_updated
-					FROM repositories WHERE {cond}"
-				),
-				[arg],
-				|r| {
-					Ok(Repo {
-						id: r.get(0)?,
-						path: text(r, 1)?,
-						name: text(r, 2)?,
-						description: text(r, 3)?,
-						remote_url: text(r, 4)?,
-						default_branch: text(r, 5)?,
-						current_branch: text(r, 6)?,
-						primary_language: text(r, 7)?,
-						total_commits: int(r, 8)?,
-						last_updated: text(r, 9)?,
-					})
-				},
-			)
-			.optional()?;
-		if repo.is_some() {
-			return Ok(repo);
-		}
-	}
-	Ok(None)
-}
-
 fn require_repo(db: &Connection, out: &mut impl Write, query: &str) -> Result<Option<Repo>> {
-	let repo = resolve_repo(db, query)?;
+	let repo = api::resolve_repo(db, query)?;
 	if repo.is_none() {
 		writeln!(out, "repo not found: {query}")?;
 	}
 	Ok(repo)
-}
-
-fn repo_tags(db: &Connection, repo_id: i64) -> Result<Vec<String>> {
-	Ok(db
-		.prepare_cached("SELECT tag FROM tags WHERE repo_id = ?1 ORDER BY tag")?
-		.query_map([repo_id], |r| r.get(0))?
-		.collect::<rusqlite::Result<_>>()?)
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -286,20 +100,8 @@ fn truncate(s: &str, n: usize) -> String {
 pub fn show(paths: &Paths, out: &mut impl Write, query: &str) -> Result<()> {
 	let db = db::open(paths)?;
 	let Some(repo) = require_repo(&db, out, query)? else { return Ok(()) };
-	let tags = repo_tags(&db, repo.id)?;
-	let snap = db
-		.query_row(
-			"SELECT staged_count, modified_count, untracked_count, ahead, behind, stash_count, has_conflicts
-			FROM status_snapshots WHERE repo_id = ?1
-			ORDER BY captured_at DESC LIMIT 1",
-			[repo.id],
-			|r| (0..7).map(|i| int(r, i)).collect::<rusqlite::Result<Vec<_>>>(),
-		)
-		.optional()?;
-	let commits: Vec<(String, String, String)> = db
-		.prepare("SELECT hash, date, message FROM commits WHERE repo_id = ?1 ORDER BY date DESC LIMIT 10")?
-		.query_map([repo.id], |r| Ok((text(r, 0)?, text(r, 1)?, text(r, 2)?)))?
-		.collect::<rusqlite::Result<_>>()?;
+	let detail = api::repo_detail(&db, repo, 10)?;
+	let repo = &detail.repo;
 
 	writeln!(out, "  {}", repo.name)?;
 	writeln!(out, "  path: {}", repo.path)?;
@@ -313,23 +115,22 @@ pub fn show(paths: &Paths, out: &mut impl Write, query: &str) -> Result<()> {
 	let lang = if repo.primary_language.is_empty() { "unknown" } else { &repo.primary_language };
 	writeln!(out, "  language: {lang}")?;
 	writeln!(out, "  commits: {}", repo.total_commits)?;
-	if !tags.is_empty() {
-		writeln!(out, "  tags: {}", tags.join(", "))?;
+	if !detail.tags.is_empty() {
+		writeln!(out, "  tags: {}", detail.tags.join(", "))?;
 	}
 	if !repo.last_updated.is_empty() {
 		writeln!(out, "  updated: {}", time::relative(&repo.last_updated))?;
 	}
 
-	if let Some(s) = snap {
-		let [staged, modified, untracked, ahead, behind, stashes, conflicts] = s[..] else { unreachable!() };
+	if let Some(s) = &detail.status {
 		let parts: Vec<String> = [
-			(staged, format!("{staged} staged")),
-			(modified, format!("{modified} modified")),
-			(untracked, format!("{untracked} untracked")),
-			(ahead, format!("+{ahead} ahead")),
-			(behind, format!("-{behind} behind")),
-			(stashes, format!("{stashes} stashes")),
-			(conflicts, "CONFLICTS".to_string()),
+			(s.staged, format!("{} staged", s.staged)),
+			(s.modified, format!("{} modified", s.modified)),
+			(s.untracked, format!("{} untracked", s.untracked)),
+			(s.ahead, format!("+{} ahead", s.ahead)),
+			(s.behind, format!("-{} behind", s.behind)),
+			(s.stashes, format!("{} stashes", s.stashes)),
+			(s.conflicts as i64, "CONFLICTS".to_string()),
 		]
 		.into_iter()
 		.filter(|(n, _)| *n != 0)
@@ -339,10 +140,10 @@ pub fn show(paths: &Paths, out: &mut impl Write, query: &str) -> Result<()> {
 		writeln!(out, "    {}", if parts.is_empty() { "clean".to_string() } else { parts.join(", ") })?;
 	}
 
-	if !commits.is_empty() {
+	if !detail.commits.is_empty() {
 		writeln!(out, "\n  recent commits:")?;
-		for (hash, date, msg) in &commits {
-			writeln!(out, "    {} {} {}", truncate(hash, 7), truncate(date, 10), truncate(msg, 60))?;
+		for c in &detail.commits {
+			writeln!(out, "    {} {} {}", truncate(&c.hash, 7), truncate(&c.date, 10), truncate(&c.message, 60))?;
 		}
 	}
 	Ok(())
@@ -351,7 +152,7 @@ pub fn show(paths: &Paths, out: &mut impl Write, query: &str) -> Result<()> {
 pub fn describe(paths: &Paths, out: &mut impl Write, query: &str, desc: &str) -> Result<()> {
 	let db = db::open(paths)?;
 	let Some(repo) = require_repo(&db, out, query)? else { return Ok(()) };
-	db.execute("UPDATE repositories SET description = ?1 WHERE id = ?2", (desc, repo.id))?;
+	api::set_description(&db, repo.id, desc)?;
 	writeln!(out, "description set for {}", repo.name)?;
 	Ok(())
 }
@@ -360,10 +161,10 @@ pub fn tag(paths: &Paths, out: &mut impl Write, query: &str, tag: &str, remove: 
 	let db = db::open(paths)?;
 	let Some(repo) = require_repo(&db, out, query)? else { return Ok(()) };
 	if remove {
-		db.execute("DELETE FROM tags WHERE repo_id = ?1 AND tag = ?2", (repo.id, tag))?;
+		api::remove_tag(&db, repo.id, tag)?;
 		writeln!(out, "removed tag '{tag}' from {}", repo.name)?;
 	} else {
-		db.execute("INSERT OR IGNORE INTO tags (repo_id, tag) VALUES (?1, ?2)", (repo.id, tag))?;
+		api::add_tag(&db, repo.id, tag)?;
 		writeln!(out, "tagged {} with '{tag}'", repo.name)?;
 	}
 	Ok(())
@@ -377,7 +178,7 @@ pub fn export(paths: &Paths, out: &mut impl Write, file: Option<&Path>) -> Resul
 		.collect::<rusqlite::Result<_>>()?;
 	let mut repos = Vec::new();
 	for (id, path, name, description) in rows {
-		let tags = repo_tags(&db, id)?;
+		let tags = api::repo_tags(&db, id)?;
 		if description.is_empty() && tags.is_empty() {
 			continue;
 		}
@@ -446,7 +247,11 @@ pub fn gc(paths: &Paths, out: &mut impl Write, yes: bool) -> Result<()> {
 		}
 	}
 	let size_before = fs::metadata(&paths.db_path)?.len();
-	let removed = remove_stale(&db, out, false)?;
+	let removed = api::remove_stale(&db)?;
+	for r in &removed {
+		writeln!(out, "  removed: {} ({})", r.name, r.path)?;
+	}
+	let removed = removed.len();
 	db::prune_snapshots(&db)?;
 	db.execute_batch("VACUUM")?;
 	drop(db);
@@ -523,6 +328,7 @@ fn print_table(out: &mut impl Write, headers: &[String], rows: &[Vec<String>]) -
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::path::PathBuf;
 	use std::process::Command;
 	use tempfile::TempDir;
 
