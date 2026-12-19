@@ -15,24 +15,27 @@ firecracker              ~/workspace  main     Rust        0    0    0  297  0  
 ## Requirements
 
 - macOS
-- Python 3.13+
-- [uv](https://docs.astral.sh/uv/)
-- git
+- git 2.35+
+- [Rust toolchain](https://rustup.rs) (to build)
+
+SQLite is compiled into the binary, so no system library is needed.
 
 ## Install
 
 ```sh
-uv tool install git+https://github.com/irelandmi/project-gobs
+cargo install --git https://github.com/irelandmi/project-gobs
 ```
 
 Or from a local clone:
 
 ```sh
 git clone https://github.com/irelandmi/project-gobs
-uv tool install ./project-gobs
+cargo install --path project-gobs
 ```
 
-This installs `gobs` as a global command.
+This installs `gobs` to `~/.cargo/bin`, which must be on your `PATH`.
+
+Upgrading from the Python version? Run `uv tool uninstall gobs` first so the old binary doesn't shadow the new one. The database is shared, so your descriptions and tags carry over.
 
 ## Configuration
 
@@ -69,7 +72,7 @@ gobs tag my-project --remove active
 
 | Command | Purpose |
 |---|---|
-| `gobs scan [paths...]` | Recursively find git repos, register and update each |
+| `gobs scan [paths...]` | Recursively find git repos (up to 4 levels deep), register and update each; auto-removes repos whose path no longer exists |
 | `gobs update [path]` | Refresh status/commits for one repo (default: cwd) |
 | `gobs status` | Table of all repos with branch, status, and activity |
 | `gobs show <repo>` | Detailed view: description, tags, status, recent commits |
@@ -78,7 +81,9 @@ gobs tag my-project --remove active
 | `gobs export [file]` | Export descriptions and tags to JSON (stdout if no file) |
 | `gobs import <file>` | Import descriptions and tags from JSON |
 | `gobs gc` | Remove stale repos, prune snapshots, vacuum (`--yes` to skip prompt) |
-| `gobs query <sql>` | Run read-only SQL against the database |
+| `gobs query <sql>` | Run read-only SQL against the database (`SELECT` only) |
+
+Commands that take a `<repo>` argument (`show`, `describe`, `tag`) resolve it by exact name, then by path, then by name prefix — so `gobs show svelte` matches `svelte_app`.
 
 ### Sorting
 
@@ -95,8 +100,11 @@ gobs status --sort mod      # by modified file count
 Filter by tag:
 
 ```sh
-gobs status --tag active    # only repos tagged "active"
+gobs status --tag active              # only repos tagged "active"
+gobs status --tag active --tag rust   # repos with BOTH tags (AND)
 ```
+
+Repeating `--tag` narrows the result — a repo must carry every listed tag to appear.
 
 ### Ad-hoc queries
 
@@ -135,6 +143,40 @@ Add to your `~/.zshrc` to scan on shell startup:
 gobs scan --quiet &!
 ```
 
+## How it works
+
+`gobs` shells out to `git` (no git library) and stores everything it gathers in one local SQLite database:
+
+- **Language detection** prefers manifest files (`Cargo.toml`, `pyproject.toml`, `package.json`, …) and otherwise falls back to counting tracked source-file extensions.
+- **Last edit** is the newest mtime among tracked files (via `git ls-files`), ignoring build artifacts and editor cruft.
+- **Status** is parsed from `git status --porcelain=v2 --branch`, capturing staged/modified/untracked counts, ahead/behind, conflicts, and stash count.
+- `scan` runs git for many repos in parallel (one worker per CPU core) and writes all results in a single transaction.
+- Each `update`/`scan` appends a **status snapshot** so history is preserved; snapshots are pruned to the last 30 days (capped at 100 per repo), and commits are kept to the most recent 50 per repo.
+
+## Development
+
+```sh
+git clone https://github.com/irelandmi/project-gobs
+cd project-gobs
+
+# Run the test suite
+cargo test
+
+# Run from source without installing
+cargo run -- status
+```
+
+| File | Purpose |
+|---|---|
+| `src/main.rs` | CLI definition (clap) and dispatch |
+| `src/commands.rs` | One function per subcommand: calls `api`, formats output |
+| `src/lib.rs` | Library entry point, so other crates (e.g. a GUI) can depend on gobs |
+| `src/api.rs` | Data-returning operations: repos, tags, scan, tasks, notes |
+| `src/model.rs` | Serde view types; the only module built with `default-features = false` (wasm-safe) |
+| `src/db.rs` | Schema, migrations, writes and pruning |
+| `src/git.rs` | `git` invocation, status parsing, language and last-edit detection |
+| `src/time.rs` | ISO-8601 formatting/parsing and relative times |
+
 ## Data
 
 The SQLite database is stored at `~/.local/share/gobs/repos.db`. WAL mode is enabled for safe concurrent access. If upgrading from `project-obs`, the database directory is automatically migrated on first run.
@@ -144,6 +186,8 @@ Tables:
 - **commits** — last 50 commits per repo
 - **status_snapshots** — append-only status history, pruned after 30 days
 - **tags** — free-form labels per repo
+- **tasks** — project-management tasks (`backlog`/`todo`/`doing`/`done`), optionally linked to a repo
+- **notes** — free-form notes per repo
 
 Access it directly:
 
