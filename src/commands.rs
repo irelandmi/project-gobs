@@ -48,9 +48,9 @@ pub fn update(paths: &Paths, out: &mut impl Write, path: &Path, quiet: bool) -> 
 	Ok(())
 }
 
-pub fn status(paths: &Paths, out: &mut impl Write, sort: Sort, tags: &[String]) -> Result<()> {
+pub fn status(paths: &Paths, out: &mut impl Write, sort: Sort, tags: &[String], project: Option<&str>) -> Result<()> {
 	let db = db::open(paths)?;
-	let rows = api::list_repos(&db, sort, tags)?;
+	let rows = api::list_repos(&db, sort, tags, project)?;
 	if rows.is_empty() {
 		writeln!(out, "no repositories tracked yet — run: gobs scan")?;
 		return Ok(());
@@ -118,6 +118,9 @@ pub fn show(paths: &Paths, out: &mut impl Write, query: &str) -> Result<()> {
 	if !detail.tags.is_empty() {
 		writeln!(out, "  tags: {}", detail.tags.join(", "))?;
 	}
+	if !detail.projects.is_empty() {
+		writeln!(out, "  projects: {}", detail.projects.join(", "))?;
+	}
 	if !repo.last_updated.is_empty() {
 		writeln!(out, "  updated: {}", time::relative(&repo.last_updated))?;
 	}
@@ -170,6 +173,31 @@ pub fn tag(paths: &Paths, out: &mut impl Write, query: &str, tag: &str, remove: 
 	Ok(())
 }
 
+pub fn project(paths: &Paths, out: &mut impl Write, query: &str, project: &str, remove: bool) -> Result<()> {
+	let db = db::open(paths)?;
+	let Some(repo) = require_repo(&db, out, query)? else { return Ok(()) };
+	if remove {
+		api::remove_project(&db, repo.id, project)?;
+		writeln!(out, "removed {} from project '{project}'", repo.name)?;
+	} else {
+		api::add_project(&db, repo.id, project)?;
+		writeln!(out, "added {} to project '{project}'", repo.name)?;
+	}
+	Ok(())
+}
+
+pub fn projects(paths: &Paths, out: &mut impl Write) -> Result<()> {
+	let db = db::open(paths)?;
+	let projects = api::list_projects(&db)?;
+	if projects.is_empty() {
+		writeln!(out, "no projects yet — run: gobs project <repo> <name>")?;
+		return Ok(());
+	}
+	let rows: Vec<Vec<String>> = projects.into_iter().map(|p| vec![p.name, p.color, p.repos.to_string()]).collect();
+	print_table(out, &["PROJECT".into(), "COLOR".into(), "REPOS".into()], &rows)?;
+	Ok(())
+}
+
 pub fn export(paths: &Paths, out: &mut impl Write, file: Option<&Path>) -> Result<()> {
 	let db = db::open(paths)?;
 	let rows: Vec<(i64, String, String, String)> = db
@@ -179,12 +207,15 @@ pub fn export(paths: &Paths, out: &mut impl Write, file: Option<&Path>) -> Resul
 	let mut repos = Vec::new();
 	for (id, path, name, description) in rows {
 		let tags = api::repo_tags(&db, id)?;
-		if description.is_empty() && tags.is_empty() {
+		let projects = api::repo_projects(&db, id)?;
+		if description.is_empty() && tags.is_empty() && projects.is_empty() {
 			continue;
 		}
-		repos.push(json!({ "path": path, "name": name, "description": description, "tags": tags }));
+		repos.push(json!({ "path": path, "name": name, "description": description, "tags": tags, "projects": projects }));
 	}
-	let data = json!({ "version": 1, "exported_at": time::now_iso(), "repositories": repos });
+	let projects: Vec<_> =
+		api::list_projects(&db)?.into_iter().map(|p| json!({ "name": p.name, "color": p.color })).collect();
+	let data = json!({ "version": 1, "exported_at": time::now_iso(), "repositories": repos, "projects": projects });
 	let output = db::ensure_ascii(&serde_json::to_string_pretty(&data)?) + "\n";
 	match file {
 		Some(f) => {
@@ -204,6 +235,14 @@ pub fn import(paths: &Paths, out: &mut impl Write, file: &Path) -> Result<()> {
 	}
 	let mut db = db::open(paths)?;
 	let tx = db.transaction()?;
+	// Projects first so exported colors win over auto-assignment; a clashing color keeps the auto one.
+	for p in data["projects"].as_array().into_iter().flatten() {
+		let Some(name) = p["name"].as_str() else { continue };
+		api::create_project(&tx, name)?;
+		if let Some(color) = p["color"].as_str() {
+			let _ = api::set_project_color(&tx, name, color);
+		}
+	}
 	let (mut imported, mut skipped) = (0, 0);
 	let entries = data["repositories"].as_array().map(Vec::as_slice).unwrap_or_default();
 	for entry in entries {
@@ -220,7 +259,10 @@ pub fn import(paths: &Paths, out: &mut impl Write, file: &Path) -> Result<()> {
 			tx.execute("UPDATE repositories SET description = ?1 WHERE id = ?2", (field("description"), id))?;
 		}
 		for tag in entry["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str()) {
-			tx.execute("INSERT OR IGNORE INTO tags (repo_id, tag) VALUES (?1, ?2)", (id, tag))?;
+			api::add_tag(&tx, id, tag)?;
+		}
+		for project in entry["projects"].as_array().into_iter().flatten().filter_map(|p| p.as_str()) {
+			api::add_project(&tx, id, project)?;
 		}
 		imported += 1;
 	}
@@ -437,7 +479,7 @@ mod tests {
 		env.track(&[&repo]);
 		env.db().execute("UPDATE repositories SET description = 'x'", []).unwrap();
 		let out = env.run(|p, o| export(p, o, None));
-		let keys = ["\"version\"", "\"exported_at\"", "\"repositories\"", "\"path\"", "\"name\"", "\"description\"", "\"tags\""];
+		let keys = ["\"version\"", "\"exported_at\"", "\"repositories\"", "\"path\"", "\"name\"", "\"description\"", "\"tags\"", "\"projects\""];
 		let positions: Vec<usize> = keys.iter().map(|k| out.find(k).unwrap()).collect();
 		assert!(positions.is_sorted(), "{out}");
 	}
@@ -551,7 +593,7 @@ mod tests {
 			.execute_batch("INSERT INTO tags (repo_id, tag) VALUES (1, 'work'), (1, 'active'), (2, 'work');")
 			.unwrap();
 		let tags: Vec<String> = tag_list.iter().map(|t| t.to_string()).collect();
-		env.run(|p, o| status(p, o, Sort::Edit, &tags))
+		env.run(|p, o| status(p, o, Sort::Edit, &tags, None))
 	}
 
 	#[test]
@@ -583,7 +625,7 @@ mod tests {
 		let env = Env::new();
 		let (b, a) = (env.repo("Bravo"), env.repo("alpha"));
 		env.track(&[&b, &a]);
-		let out = env.run(|p, o| status(p, o, Sort::Name, &[]));
+		let out = env.run(|p, o| status(p, o, Sort::Name, &[], None));
 		assert!(out.find("alpha").unwrap() < out.find("Bravo").unwrap(), "{out}");
 	}
 
@@ -647,6 +689,30 @@ mod tests {
 		fs::remove_dir_all(&repo).unwrap();
 		let out = env.run(|p, o| scan(p, o, &base, false));
 		assert!(out.contains("removed 1 stale repos"), "{out}");
+	}
+
+	#[test]
+	fn project_cli_roundtrip() {
+		let env = Env::new();
+		let (a, b) = (env.repo("app"), env.repo("lib"));
+		env.track(&[&a, &b]);
+		assert!(env.run(projects).starts_with("no projects yet"));
+		assert_eq!(env.run(|p, o| project(p, o, "app", "suite", false)), "added app to project 'suite'\n");
+		env.run(|p, o| project(p, o, "lib", "suite", false));
+		assert!(env.run(|p, o| show(p, o, "app")).contains("projects: suite"));
+		assert!(env.run(projects).contains("suite    #ef9f27  2"));
+
+		gobs::api::set_project_color(&env.db(), "suite", "#123456").unwrap();
+		let file = env.root().join("export.json");
+		env.run(|p, o| export(p, o, Some(&file)));
+		gobs::api::delete_project(&env.db(), "suite").unwrap();
+		env.run(|p, o| project(p, o, "app", "suite", false));
+		let out = env.run(|p, o| status(p, o, Sort::Name, &[], Some("suite")));
+		assert!(out.contains("app") && !out.contains("lib"), "{out}");
+		env.run(|p, o| import(p, o, &file));
+		let out = env.run(|p, o| status(p, o, Sort::Name, &[], Some("suite")));
+		assert!(out.contains("app") && out.contains("lib"), "{out}");
+		assert!(env.run(projects).contains("#123456"), "export restores colors");
 	}
 
 	#[test]

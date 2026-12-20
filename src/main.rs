@@ -40,6 +40,9 @@ enum Cmd {
 		/// Filter by tag (repeat to require all)
 		#[arg(short, long = "tag", value_name = "TAG")]
 		tag: Vec<String>,
+		/// Only repos in this project
+		#[arg(short, long)]
+		project: Option<String>,
 	},
 	/// Detailed view of a repo
 	Show {
@@ -62,12 +65,23 @@ enum Cmd {
 		#[arg(short, long)]
 		remove: bool,
 	},
-	/// Export descriptions and tags
+	/// Add/remove a repo from a project
+	Project {
+		/// Repo name or path
+		repo: String,
+		/// Project name
+		project: String,
+		#[arg(short, long)]
+		remove: bool,
+	},
+	/// List projects and their repo counts
+	Projects,
+	/// Export descriptions, tags and projects
 	Export {
 		/// Output file (default: stdout)
 		file: Option<PathBuf>,
 	},
-	/// Import descriptions and tags
+	/// Import descriptions, tags and projects
 	Import {
 		/// JSON file to import
 		file: PathBuf,
@@ -106,10 +120,12 @@ fn run(cmd: Cmd) -> db::Result<()> {
 			let target = path.or_else(hook_cwd).unwrap_or_else(|| PathBuf::from("."));
 			commands::update(&paths, out, &realpath(target), quiet)
 		}
-		Cmd::Status { sort, tag } => commands::status(&paths, out, sort, &tag),
+		Cmd::Status { sort, tag, project } => commands::status(&paths, out, sort, &tag, project.as_deref()),
 		Cmd::Show { repo } => commands::show(&paths, out, &repo),
 		Cmd::Describe { repo, text } => commands::describe(&paths, out, &repo, &text),
 		Cmd::Tag { repo, tag, remove } => commands::tag(&paths, out, &repo, &tag, remove),
+		Cmd::Project { repo, project, remove } => commands::project(&paths, out, &repo, &project, remove),
+		Cmd::Projects => commands::projects(&paths, out),
 		Cmd::Export { file } => commands::export(&paths, out, file.as_deref()),
 		Cmd::Import { file } => commands::import(&paths, out, Path::new(&file)),
 		Cmd::Gc { yes } => commands::gc(&paths, out, yes),

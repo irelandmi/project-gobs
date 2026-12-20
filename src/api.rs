@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 
 use crate::db::{self, RepoRef, Result};
 use crate::model::{
-	CommitView, NewTask, Note, Repo, RepoDetail, RepoSummary, ScanReport, Sort, StatusCounts, Task,
+	CommitView, NewTask, Note, ProjectSummary, Repo, RepoDetail, RepoSummary, ScanReport, Sort, StatusCounts, Task,
 };
 use crate::{git, time};
 
@@ -90,7 +90,8 @@ pub fn refresh_repo(db: &mut Connection, repo_id: i64) -> Result<bool> {
 	}
 }
 
-pub fn list_repos(db: &Connection, sort: Sort, tags: &[String]) -> Result<Vec<RepoSummary>> {
+/// Repos carrying every tag in `tags`, and `project` when given.
+pub fn list_repos(db: &Connection, sort: Sort, tags: &[String], project: Option<&str>) -> Result<Vec<RepoSummary>> {
 	let mut sql = String::from(
 		"SELECT r.id, r.name, r.path, r.description, r.current_branch, r.primary_language,
 			s.staged_count, s.modified_count, s.untracked_count, s.ahead, s.behind, s.stash_count,
@@ -103,17 +104,25 @@ pub fn list_repos(db: &Connection, sort: Sort, tags: &[String]) -> Result<Vec<Re
 			ORDER BY captured_at DESC LIMIT 1
 		)",
 	);
+	let mut conds = Vec::new();
 	let mut params: Vec<Value> = Vec::new();
 	if !tags.is_empty() {
 		let placeholders = vec!["?"; tags.len()].join(", ");
-		sql += &format!(
-			" WHERE r.id IN (
+		conds.push(format!(
+			"r.id IN (
 				SELECT repo_id FROM tags WHERE tag IN ({placeholders})
 				GROUP BY repo_id HAVING COUNT(DISTINCT tag) = ?
 			)"
-		);
+		));
 		params.extend(tags.iter().cloned().map(Value::Text));
 		params.push(Value::Integer(tags.len() as i64));
+	}
+	if let Some(p) = project {
+		conds.push("r.id IN (SELECT repo_id FROM repo_projects WHERE project = ?)".into());
+		params.push(Value::Text(p.into()));
+	}
+	if !conds.is_empty() {
+		sql += &format!(" WHERE {}", conds.join(" AND "));
 	}
 	let mut rows = db
 		.prepare(&sql)?
@@ -135,11 +144,13 @@ pub fn list_repos(db: &Connection, sort: Sort, tags: &[String]) -> Result<Vec<Re
 				last_commit: text(r, 13)?,
 				last_edited: text(r, 14)?,
 				tags: Vec::new(),
+				projects: Vec::new(),
 			})
 		})?
 		.collect::<rusqlite::Result<Vec<_>>>()?;
 	for r in &mut rows {
 		r.tags = repo_tags(db, r.id)?;
+		r.projects = repo_projects(db, r.id)?;
 	}
 
 	match sort {
@@ -198,8 +209,115 @@ pub fn repo_tags(db: &Connection, repo_id: i64) -> Result<Vec<String>> {
 		.collect::<rusqlite::Result<_>>()?)
 }
 
+pub fn repo_projects(db: &Connection, repo_id: i64) -> Result<Vec<String>> {
+	Ok(db
+		.prepare_cached("SELECT project FROM repo_projects WHERE repo_id = ?1 ORDER BY project")?
+		.query_map([repo_id], |r| r.get(0))?
+		.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Distinct colors that read well on the dark terminal theme; assigned in order.
+const PROJECT_PALETTE: [&str; 16] = [
+	"#ef9f27", "#5da9e9", "#c678dd", "#56b6c2", "#e5c07b", "#f78c6c", "#ff79c6", "#98c379", "#82aaff", "#f07178",
+	"#c3e88d", "#89ddff", "#ffcb6b", "#bd93f9", "#ff9e64", "#7fdbca",
+];
+
+fn hsl_hex(h: f64, s: f64, l: f64) -> String {
+	let a = s * l.min(1.0 - l);
+	let f = |n: f64| {
+		let k = (n + h / 30.0) % 12.0;
+		let v = l - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0);
+		(v * 255.0).round() as u8
+	};
+	format!("#{:02x}{:02x}{:02x}", f(0.0), f(8.0), f(4.0))
+}
+
+/// First palette color not taken; past the palette, golden-angle hues.
+fn next_project_color(db: &Connection) -> Result<String> {
+	let used: HashSet<String> = db
+		.prepare("SELECT color FROM projects")?
+		.query_map([], |r| r.get(0))?
+		.collect::<rusqlite::Result<_>>()?;
+	if let Some(c) = PROJECT_PALETTE.iter().find(|c| !used.contains(**c)) {
+		return Ok(c.to_string());
+	}
+	Ok((0..)
+		.map(|i| hsl_hex((i as f64 * 137.508) % 360.0, 0.65, 0.65))
+		.find(|c| !used.contains(c))
+		.expect("hue space is effectively unbounded"))
+}
+
+/// Creates the project with an auto-assigned color if it doesn't exist yet.
+pub fn create_project(db: &Connection, name: &str) -> Result<()> {
+	if db.query_row("SELECT 1 FROM projects WHERE name = ?1", [name], |_| Ok(())).optional()?.is_none() {
+		db.execute("INSERT INTO projects (name, color) VALUES (?1, ?2)", (name, next_project_color(db)?))?;
+	}
+	Ok(())
+}
+
+/// Gives a color to projects that only exist as memberships (created before colors existed).
+pub fn backfill_projects(db: &Connection) -> Result<()> {
+	let orphans: Vec<String> = db
+		.prepare("SELECT DISTINCT project FROM repo_projects WHERE project NOT IN (SELECT name FROM projects) ORDER BY project")?
+		.query_map([], |r| r.get(0))?
+		.collect::<rusqlite::Result<_>>()?;
+	for name in orphans {
+		create_project(db, &name)?;
+	}
+	Ok(())
+}
+
+/// Sets a project's color; colors are unique across projects.
+pub fn set_project_color(db: &Connection, name: &str, color: &str) -> Result<()> {
+	let color = color.to_ascii_lowercase();
+	let valid = color.len() == 7 && color.starts_with('#') && color[1..].bytes().all(|b| b.is_ascii_hexdigit());
+	if !valid {
+		return Err(format!("invalid color {color:?}: expected #rrggbb").into());
+	}
+	let taken: Option<String> = db
+		.query_row("SELECT name FROM projects WHERE color = ?1 AND name != ?2", (&color, name), |r| r.get(0))
+		.optional()?;
+	if let Some(other) = taken {
+		return Err(format!("{color} is already used by @{other}").into());
+	}
+	if db.execute("UPDATE projects SET color = ?1 WHERE name = ?2", (&color, name))? == 0 {
+		return Err(format!("no such project: {name}").into());
+	}
+	Ok(())
+}
+
+/// Removes the project and all its memberships.
+pub fn delete_project(db: &Connection, name: &str) -> Result<()> {
+	db.execute("DELETE FROM repo_projects WHERE project = ?1", [name])?;
+	db.execute("DELETE FROM projects WHERE name = ?1", [name])?;
+	Ok(())
+}
+
+/// All projects, including ones with no repos yet.
+pub fn list_projects(db: &Connection) -> Result<Vec<ProjectSummary>> {
+	Ok(db
+		.prepare(
+			"SELECT p.name, p.color, (SELECT COUNT(*) FROM repo_projects WHERE project = p.name)
+			FROM projects p ORDER BY p.name",
+		)?
+		.query_map([], |r| Ok(ProjectSummary { name: r.get(0)?, color: r.get(1)?, repos: r.get(2)? }))?
+		.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn add_project(db: &Connection, repo_id: i64, project: &str) -> Result<()> {
+	create_project(db, project)?;
+	db.execute("INSERT OR IGNORE INTO repo_projects (repo_id, project) VALUES (?1, ?2)", (repo_id, project))?;
+	Ok(())
+}
+
+pub fn remove_project(db: &Connection, repo_id: i64, project: &str) -> Result<()> {
+	db.execute("DELETE FROM repo_projects WHERE repo_id = ?1 AND project = ?2", (repo_id, project))?;
+	Ok(())
+}
+
 pub fn repo_detail(db: &Connection, repo: Repo, max_commits: i64) -> Result<RepoDetail> {
 	let tags = repo_tags(db, repo.id)?;
+	let projects = repo_projects(db, repo.id)?;
 	let status = db
 		.query_row(
 			"SELECT staged_count, modified_count, untracked_count, ahead, behind, stash_count, has_conflicts
@@ -225,7 +343,7 @@ pub fn repo_detail(db: &Connection, repo: Repo, max_commits: i64) -> Result<Repo
 			Ok(CommitView { hash: text(r, 0)?, author: text(r, 1)?, date: text(r, 2)?, message: text(r, 3)? })
 		})?
 		.collect::<rusqlite::Result<_>>()?;
-	Ok(RepoDetail { repo, tags, status, commits })
+	Ok(RepoDetail { repo, tags, projects, status, commits })
 }
 
 pub fn set_description(db: &Connection, repo_id: i64, desc: &str) -> Result<()> {
@@ -374,7 +492,7 @@ mod tests {
 		let (_tmp, db) = mem_db();
 		add_tag(&db, 1, "web").unwrap();
 		add_tag(&db, 1, "active").unwrap();
-		let repos = list_repos(&db, Sort::Name, &[]).unwrap();
+		let repos = list_repos(&db, Sort::Name, &[], None).unwrap();
 		assert_eq!(repos[0].tags, ["active", "web"]);
 		remove_tag(&db, 1, "web").unwrap();
 		set_description(&db, 1, "desc").unwrap();
@@ -383,5 +501,61 @@ mod tests {
 		let detail = repo_detail(&db, repo, 10).unwrap();
 		assert_eq!((detail.repo.description.as_str(), detail.tags.as_slice()), ("desc", &["active".to_string()][..]));
 		assert_eq!(detail.status, None);
+	}
+
+	#[test]
+	fn projects_label_and_filter_repos() {
+		let (_tmp, db) = mem_db();
+		db.execute("INSERT INTO repositories (path, name) VALUES ('/x/beta', 'beta')", []).unwrap();
+		add_project(&db, 1, "workflow").unwrap();
+		add_project(&db, 1, "workflow").unwrap();
+		add_project(&db, 2, "workflow").unwrap();
+		add_project(&db, 2, "games").unwrap();
+		add_tag(&db, 1, "workflow").unwrap();
+
+		let names = |p| list_repos(&db, Sort::Name, &[], p).unwrap().into_iter().map(|r| r.name).collect::<Vec<_>>();
+		assert_eq!(names(Some("workflow")), ["alpha", "beta"]);
+		assert_eq!(names(Some("games")), ["beta"]);
+		assert_eq!(list_repos(&db, Sort::Name, &["workflow".into()], Some("games")).unwrap(), []);
+		let counts: Vec<_> = list_projects(&db).unwrap().into_iter().map(|p| (p.name, p.repos)).collect();
+		assert_eq!(counts, [("games".to_string(), 1), ("workflow".to_string(), 2)]);
+		assert_eq!(repo_detail(&db, get_repo(&db, 2).unwrap().unwrap(), 1).unwrap().projects, ["games", "workflow"]);
+
+		remove_project(&db, 2, "games").unwrap();
+		assert_eq!(names(Some("games")), Vec::<String>::new());
+		assert_eq!(list_projects(&db).unwrap()[0].repos, 0, "empty projects are kept");
+		delete_project(&db, "workflow").unwrap();
+		assert_eq!(names(Some("workflow")), Vec::<String>::new());
+		assert_eq!(list_projects(&db).unwrap().len(), 1);
+	}
+
+	#[test]
+	fn backfill_colors_legacy_memberships() {
+		let (_tmp, db) = mem_db();
+		db.execute("INSERT INTO repo_projects (repo_id, project) VALUES (1, 'legacy')", []).unwrap();
+		assert!(list_projects(&db).unwrap().is_empty());
+		backfill_projects(&db).unwrap();
+		let p = &list_projects(&db).unwrap()[0];
+		assert_eq!((p.name.as_str(), p.color.as_str(), p.repos), ("legacy", PROJECT_PALETTE[0], 1));
+	}
+
+	#[test]
+	fn project_colors_are_unique() {
+		let (_tmp, db) = mem_db();
+		for i in 0..(PROJECT_PALETTE.len() + 5) {
+			create_project(&db, &format!("p{i}")).unwrap();
+		}
+		create_project(&db, "p0").unwrap();
+		let colors: Vec<_> = list_projects(&db).unwrap().into_iter().map(|p| p.color).collect();
+		assert_eq!(colors.len(), PROJECT_PALETTE.len() + 5);
+		assert_eq!(colors.iter().collect::<HashSet<_>>().len(), colors.len());
+		assert!(colors.iter().all(|c| c.len() == 7 && c.starts_with('#')));
+
+		set_project_color(&db, "p0", "#ABCDEF").unwrap();
+		assert_eq!(list_projects(&db).unwrap()[0].color, "#abcdef");
+		assert!(set_project_color(&db, "p1", "#abcdef").unwrap_err().to_string().contains("@p0"));
+		set_project_color(&db, "p0", "#abcdef").unwrap();
+		assert!(set_project_color(&db, "p0", "red").is_err());
+		assert!(set_project_color(&db, "nope", "#000001").is_err());
 	}
 }
