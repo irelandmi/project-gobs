@@ -67,6 +67,19 @@ CREATE TABLE IF NOT EXISTS tags (
 	UNIQUE(repo_id, tag)
 );
 
+CREATE TABLE IF NOT EXISTS projects (
+	name TEXT PRIMARY KEY,
+	color TEXT NOT NULL,
+	created_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS repo_projects (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	repo_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+	project TEXT NOT NULL,
+	UNIQUE(repo_id, project)
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	repo_id INTEGER REFERENCES repositories(id) ON DELETE SET NULL,
@@ -121,6 +134,7 @@ pub fn open(paths: &Paths) -> Result<Connection> {
 	db.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
 	db.execute_batch("PRAGMA foreign_keys=ON;")?;
 	db.execute_batch(SCHEMA)?;
+	crate::api::backfill_projects(&db)?;
 	Ok(db)
 }
 

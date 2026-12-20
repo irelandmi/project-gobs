@@ -37,6 +37,7 @@ pub struct RepoSummary {
 	pub last_commit: String,
 	pub last_edited: String,
 	pub tags: Vec<String>,
+	pub projects: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -77,8 +78,17 @@ pub struct CommitView {
 pub struct RepoDetail {
 	pub repo: Repo,
 	pub tags: Vec<String>,
+	pub projects: Vec<String>,
 	pub status: Option<StatusCounts>,
 	pub commits: Vec<CommitView>,
+}
+
+/// A project, its display color (`#rrggbb`), and how many repos belong to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSummary {
+	pub name: String,
+	pub color: String,
+	pub repos: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

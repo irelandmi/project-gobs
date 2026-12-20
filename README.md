@@ -78,8 +78,10 @@ gobs tag my-project --remove active
 | `gobs show <repo>` | Detailed view: description, tags, status, recent commits |
 | `gobs describe <repo> <text>` | Set project description |
 | `gobs tag <repo> <tag>` | Add a tag (`--remove` to delete) |
-| `gobs export [file]` | Export descriptions and tags to JSON (stdout if no file) |
-| `gobs import <file>` | Import descriptions and tags from JSON |
+| `gobs project <repo> <name>` | Add a repo to a project (`--remove` to delete) |
+| `gobs projects` | List projects with their color and repo count |
+| `gobs export [file]` | Export descriptions, tags and projects to JSON (stdout if no file) |
+| `gobs import <file>` | Import descriptions, tags and projects from JSON |
 | `gobs gc` | Remove stale repos, prune snapshots, vacuum (`--yes` to skip prompt) |
 | `gobs query <sql>` | Run read-only SQL against the database (`SELECT` only) |
 
@@ -105,6 +107,17 @@ gobs status --tag active --tag rust   # repos with BOTH tags (AND)
 ```
 
 Repeating `--tag` narrows the result — a repo must carry every listed tag to appear.
+
+### Projects
+
+Projects are a separate kind of label for grouping repos that make up one piece of work (e.g. `project-gobs` + `personal-workflow`). A repo can belong to several projects.
+
+```sh
+gobs project project-gobs workflow
+gobs project personal-workflow workflow
+gobs projects                        # list projects
+gobs status --project workflow       # only repos in the project
+```
 
 ### Ad-hoc queries
 
@@ -186,6 +199,8 @@ Tables:
 - **commits** — last 50 commits per repo
 - **status_snapshots** — append-only status history, pruned after 30 days
 - **tags** — free-form labels per repo
+- **projects** — project names and their unique display colors
+- **repo_projects** — project membership per repo
 - **tasks** — project-management tasks (`backlog`/`todo`/`doing`/`done`), optionally linked to a repo
 - **notes** — free-form notes per repo
 
